@@ -796,22 +796,49 @@ class _CodexCompletionsAdapter:
                 timeout_timer.daemon = True
                 timeout_timer.start()
             _check_cancelled()
-            with self._client.responses.stream(**resp_kwargs) as stream:
-                for _event in stream:
+            try:
+                with self._client.responses.stream(**resp_kwargs) as stream:
+                    for _event in stream:
+                        _check_cancelled()
+                        _etype = getattr(_event, "type", "")
+                        if _etype == "response.output_item.done":
+                            _done = getattr(_event, "item", None)
+                            if _done is not None:
+                                collected_output_items.append(_done)
+                        elif "output_text.delta" in _etype:
+                            _delta = getattr(_event, "delta", "")
+                            if _delta:
+                                collected_text_deltas.append(_delta)
+                        elif "function_call" in _etype:
+                            has_function_calls = True
                     _check_cancelled()
-                    _etype = getattr(_event, "type", "")
-                    if _etype == "response.output_item.done":
-                        _done = getattr(_event, "item", None)
-                        if _done is not None:
-                            collected_output_items.append(_done)
-                    elif "output_text.delta" in _etype:
-                        _delta = getattr(_event, "delta", "")
-                        if _delta:
-                            collected_text_deltas.append(_delta)
-                    elif "function_call" in _etype:
-                        has_function_calls = True
-                _check_cancelled()
-                final = stream.get_final_response()
+                    final = stream.get_final_response()
+            except TypeError as _te:
+                # Issue #11179: the openai SDK (2.24.0) crashes — during event
+                # accumulation in `for _event in stream` or inside
+                # get_final_response() — when the codex backend sends a terminal
+                # response whose `output` is null ("'NoneType' object is not
+                # iterable"). Mirror the main run_codex_stream recovery so
+                # auxiliary calls (summaries, titles, iteration-limit recaps)
+                # don't fail outright. Rebuild from the items/text already
+                # collected during streaming.
+                if "not iterable" not in str(_te).lower():
+                    raise
+                _assembled = "".join(collected_text_deltas)
+                if collected_output_items:
+                    _recovered = list(collected_output_items)
+                elif _assembled and not has_function_calls:
+                    _recovered = [SimpleNamespace(
+                        type="message", role="assistant", status="completed",
+                        content=[SimpleNamespace(type="output_text", text=_assembled)],
+                    )]
+                else:
+                    _recovered = []
+                final = SimpleNamespace(output=_recovered, usage=None)
+                logger.warning(
+                    "Codex auxiliary: recovered from null-output stream crash "
+                    "(%s); rebuilt %d output item(s).", _te, len(_recovered),
+                )
 
             # Backfill empty output from collected stream events
             _output = getattr(final, "output", None)

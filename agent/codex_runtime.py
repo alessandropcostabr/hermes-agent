@@ -191,6 +191,10 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         if agent._interrupt_requested:
             raise InterruptedError("Agent interrupted before Codex stream retry")
         collected_output_items: list = []
+        # Capture the raw terminal Response object from stream events so we can
+        # recover if the SDK's get_final_response() parser crashes on a null
+        # output list (issue #11179).
+        terminal_response = None
         try:
             with active_client.responses.stream(**api_kwargs) as stream:
                 for event in stream:
@@ -228,24 +232,50 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                         done_item = getattr(event, "item", None)
                         if done_item is not None:
                             collected_output_items.append(done_item)
-                    # Log non-completed terminal events for diagnostics
-                    elif event_type in {"response.incomplete", "response.failed"}:
+                    # Capture the raw terminal Response so we can fall back to
+                    # it if get_final_response() crashes on a null output list,
+                    # and log non-completed terminal events for diagnostics.
+                    elif event_type in {"response.completed", "response.incomplete", "response.failed"}:
                         resp_obj = getattr(event, "response", None)
-                        status = getattr(resp_obj, "status", None) if resp_obj else None
-                        incomplete_details = getattr(resp_obj, "incomplete_details", None) if resp_obj else None
-                        logger.warning(
-                            "Codex Responses stream received terminal event %s "
-                            "(status=%s, incomplete_details=%s, streamed_chars=%d). %s",
-                            event_type, status, incomplete_details,
-                            sum(len(p) for p in agent._codex_streamed_text_parts),
-                            agent._client_log_context(),
-                        )
-                final_response = stream.get_final_response()
-                # PATCH: ChatGPT Codex backend streams valid output items
-                # but get_final_response() can return an empty output list.
-                # Backfill from collected items or synthesize from deltas.
+                        if resp_obj is not None:
+                            terminal_response = resp_obj
+                        if event_type in {"response.incomplete", "response.failed"}:
+                            status = getattr(resp_obj, "status", None) if resp_obj else None
+                            incomplete_details = getattr(resp_obj, "incomplete_details", None) if resp_obj else None
+                            logger.warning(
+                                "Codex Responses stream received terminal event %s "
+                                "(status=%s, incomplete_details=%s, streamed_chars=%d). %s",
+                                event_type, status, incomplete_details,
+                                sum(len(p) for p in agent._codex_streamed_text_parts),
+                                agent._client_log_context(),
+                            )
+                try:
+                    final_response = stream.get_final_response()
+                except TypeError as exc:
+                    # Issue #11179: the openai SDK (2.24.0) parser crashes in
+                    # lib/_parsing/_responses.py with "'NoneType' object is not
+                    # iterable" when the chatgpt.com/backend-api/codex backend
+                    # sends a terminal response whose `output` is null. That
+                    # TypeError would otherwise escape this method (only httpx
+                    # and RuntimeError are caught here) and be classified
+                    # upstream as a non-retryable local bug — surfacing the raw
+                    # error to the user. Recover from the terminal Response we
+                    # captured during streaming; the backfill below repopulates
+                    # `output` from the items we already collected.
+                    if "not iterable" not in str(exc).lower() or terminal_response is None:
+                        raise
+                    logger.warning(
+                        "Codex get_final_response() crashed parsing null output "
+                        "(%s); recovering from terminal response + %d collected "
+                        "stream item(s). %s",
+                        exc, len(collected_output_items), agent._client_log_context(),
+                    )
+                    final_response = terminal_response
+                # PATCH: ChatGPT Codex backend streams valid output items but
+                # get_final_response() can return an empty — or null — output
+                # list. Backfill from collected items or synthesize from deltas.
                 _out = getattr(final_response, "output", None)
-                if isinstance(_out, list) and not _out:
+                if _out is None or (isinstance(_out, list) and not _out):
                     if collected_output_items:
                         final_response.output = list(collected_output_items)
                         logger.debug(
@@ -263,6 +293,18 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                         logger.debug(
                             "Codex stream: synthesized output from %d text deltas (%d chars)",
                             len(agent._codex_streamed_text_parts), len(assembled),
+                        )
+                    elif _out is None:
+                        # Null output with nothing to backfill — coerce to an
+                        # empty list so the caller's validate_response() routes
+                        # this to the retry/fallback path instead of crashing
+                        # downstream normalization on a None output.
+                        final_response.output = []
+                        logger.warning(
+                            "Codex stream: terminal output was null with no "
+                            "recoverable items; coerced to [] to trigger "
+                            "retry/fallback. %s",
+                            agent._client_log_context(),
                         )
                 return final_response
         except (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ConnectError, ConnectionError) as exc:
@@ -329,6 +371,57 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 )
                 return agent._run_codex_create_stream_fallback(api_kwargs, client=active_client)
             raise
+        except TypeError as exc:
+            # Issue #11179: the openai SDK (2.24.0) crashes *during* event
+            # accumulation (lib/_parsing/_responses.py:61 — `for output in
+            # response.output`) when the codex backend sends a terminal event
+            # (response.completed/failed/incomplete) whose `output` is null.
+            # The crash happens inside `for event in stream`, before
+            # get_final_response() is ever reached — so the guard there never
+            # runs. The output items already yielded via response.output_item.
+            # done are still valid; rebuild a minimal response from them rather
+            # than letting the TypeError escape (upstream classifies it as a
+            # fatal non-retryable local bug and surfaces it raw to the user).
+            if "not iterable" not in str(exc).lower():
+                raise
+            assembled_text = "".join(agent._codex_streamed_text_parts)
+            if collected_output_items:
+                recovered_output = list(collected_output_items)
+                logger.warning(
+                    "Codex stream crashed parsing null output (%s); recovered "
+                    "%d collected output item(s). %s",
+                    exc, len(collected_output_items), agent._client_log_context(),
+                )
+            elif assembled_text and not has_tool_calls:
+                recovered_output = [SimpleNamespace(
+                    type="message", role="assistant", status="completed",
+                    content=[SimpleNamespace(type="output_text", text=assembled_text)],
+                )]
+                logger.warning(
+                    "Codex stream crashed parsing null output (%s); recovered "
+                    "%d streamed text char(s). %s",
+                    exc, len(assembled_text), agent._client_log_context(),
+                )
+            else:
+                # Nothing recoverable — return empty output so the caller's
+                # validate_response() routes to retry/fallback instead of
+                # aborting on the raw TypeError.
+                recovered_output = []
+                logger.warning(
+                    "Codex stream crashed parsing null output (%s) with nothing "
+                    "to recover; returning empty output to trigger "
+                    "retry/fallback. %s",
+                    exc, agent._client_log_context(),
+                )
+            return SimpleNamespace(
+                output=recovered_output,
+                status="completed" if recovered_output else "incomplete",
+                output_text=assembled_text,
+                incomplete_details=None,
+                error=None,
+                usage=None,
+                model=getattr(agent, "model", None),
+            )
 
 
 

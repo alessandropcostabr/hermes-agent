@@ -2104,6 +2104,63 @@ class TestCodexAdapterReasoningTranslation:
         adapter = _CodexCompletionsAdapter(real_client, "gpt-5.3-codex")
         return adapter, captured_kwargs
 
+    def test_recovers_when_get_final_response_crashes_on_null_output(self):
+        """Issue #11179: the openai SDK crashes with 'NoneType' object is not
+        iterable on a terminal null output. The auxiliary adapter must recover
+        from the output items already streamed instead of raising."""
+        from agent.auxiliary_client import _CodexCompletionsAdapter
+        from types import SimpleNamespace
+
+        done_item = SimpleNamespace(
+            type="message",
+            content=[SimpleNamespace(type="output_text", text="recovered text")],
+        )
+        done_event = SimpleNamespace(type="response.output_item.done", item=done_item)
+
+        class _CrashingStream:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def __iter__(self): return iter([done_event])
+            def get_final_response(self):
+                raise TypeError("'NoneType' object is not iterable")
+
+        real_client = MagicMock()
+        real_client.responses.stream = lambda **k: _CrashingStream()
+        adapter = _CodexCompletionsAdapter(real_client, "gpt-5.3-codex")
+
+        resp = adapter.create(messages=[{"role": "user", "content": "hi"}])
+        assert resp.choices[0].message.content == "recovered text"
+        assert resp.choices[0].finish_reason == "stop"
+
+    def test_recovers_when_stream_iteration_crashes_on_null_output(self):
+        """Same bug, but the SDK blows up *during* event iteration (before
+        get_final_response is reached) — the real production path."""
+        from agent.auxiliary_client import _CodexCompletionsAdapter
+        from types import SimpleNamespace
+
+        done_item = SimpleNamespace(
+            type="message",
+            content=[SimpleNamespace(type="output_text", text="from stream")],
+        )
+
+        def _crashing_iter():
+            yield SimpleNamespace(type="response.output_item.done", item=done_item)
+            raise TypeError("'NoneType' object is not iterable")
+
+        class _CrashingStream:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def __iter__(self): return _crashing_iter()
+            def get_final_response(self):  # pragma: no cover — must not be reached
+                raise AssertionError("get_final_response should not be called")
+
+        real_client = MagicMock()
+        real_client.responses.stream = lambda **k: _CrashingStream()
+        adapter = _CodexCompletionsAdapter(real_client, "gpt-5.3-codex")
+
+        resp = adapter.create(messages=[{"role": "user", "content": "hi"}])
+        assert resp.choices[0].message.content == "from stream"
+
     def test_reasoning_effort_medium_translated_to_top_level(self):
         adapter, captured = self._build_adapter()
         adapter.create(

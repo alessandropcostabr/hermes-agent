@@ -811,6 +811,154 @@ class TestCodexStreamCallbacks:
         response = agent._run_codex_stream({}, client=mock_client)
         assert "Hello from Codex!" in deltas
 
+    def test_codex_recovers_when_get_final_response_crashes_on_null_output(self):
+        """Issue #11179: the openai SDK (2.24.0) parser raises
+        ``TypeError: 'NoneType' object is not iterable`` from
+        get_final_response() when the chatgpt.com/backend-api/codex backend
+        sends a terminal ``response.completed`` whose ``output`` is null. The
+        stream runner must recover from the output items already collected
+        during streaming instead of letting the TypeError escape (which would
+        be surfaced to the user as a fatal "⚠️ 'NoneType' object is not
+        iterable" message)."""
+        from run_agent import AIAgent
+
+        agent = AIAgent(
+            api_key="test-key",
+            base_url="https://chatgpt.com/backend-api/codex",
+            model="gpt-5.4",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+        )
+        agent.api_mode = "codex_responses"
+        agent._interrupt_requested = False
+
+        done_item = SimpleNamespace(
+            type="message",
+            role="assistant",
+            status="completed",
+            content=[SimpleNamespace(type="output_text", text="Recovered!")],
+        )
+        mock_event_done_item = SimpleNamespace(
+            type="response.output_item.done",
+            item=done_item,
+        )
+        # Terminal frame carrying a response whose output is null — mirrors the
+        # malformed frame the codex backend emits under cooldown/degradation.
+        terminal_resp = SimpleNamespace(output=None, status="completed")
+        mock_event_completed = SimpleNamespace(
+            type="response.completed",
+            response=terminal_resp,
+            delta="",
+        )
+
+        mock_stream = MagicMock()
+        mock_stream.__enter__ = MagicMock(return_value=mock_stream)
+        mock_stream.__exit__ = MagicMock(return_value=False)
+        mock_stream.__iter__ = MagicMock(
+            return_value=iter([mock_event_done_item, mock_event_completed])
+        )
+        # Reproduce the exact SDK 2.24.0 crash.
+        mock_stream.get_final_response.side_effect = TypeError(
+            "'NoneType' object is not iterable"
+        )
+
+        mock_client = MagicMock()
+        mock_client.responses.stream.return_value = mock_stream
+
+        # Must NOT raise — the TypeError is caught and recovered.
+        response = agent._run_codex_stream({}, client=mock_client)
+
+        assert response is terminal_resp
+        assert isinstance(response.output, list)
+        assert response.output == [done_item]
+
+    def test_codex_recovers_when_stream_iteration_crashes_on_null_output(self):
+        """Issue #11179 (real path): the openai SDK crashes *inside* the
+        event loop — accumulate_event -> parse_response -> `for output in
+        response.output` — while handling a terminal event whose output is
+        null. This happens during `for event in stream`, before
+        get_final_response() is reached. The runner must recover from the
+        output items already yielded via response.output_item.done instead
+        of letting the TypeError escape."""
+        from run_agent import AIAgent
+
+        agent = AIAgent(
+            api_key="test-key",
+            base_url="https://chatgpt.com/backend-api/codex",
+            model="gpt-5.4",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+        )
+        agent.api_mode = "codex_responses"
+        agent._interrupt_requested = False
+
+        done_item = SimpleNamespace(
+            type="message",
+            role="assistant",
+            status="completed",
+            content=[SimpleNamespace(type="output_text", text="Recovered!")],
+        )
+
+        def _crashing_iter():
+            # A valid output item is delivered, then the SDK blows up parsing
+            # the terminal event's null output — exactly as in the real stack.
+            yield SimpleNamespace(type="response.output_item.done", item=done_item)
+            raise TypeError("'NoneType' object is not iterable")
+
+        mock_stream = MagicMock()
+        mock_stream.__enter__ = MagicMock(return_value=mock_stream)
+        mock_stream.__exit__ = MagicMock(return_value=False)
+        mock_stream.__iter__ = MagicMock(return_value=_crashing_iter())
+        # get_final_response must never be reached on this path.
+        mock_stream.get_final_response.side_effect = AssertionError(
+            "get_final_response() should not be called after iteration crash"
+        )
+
+        mock_client = MagicMock()
+        mock_client.responses.stream.return_value = mock_stream
+
+        # Must NOT raise — recovers from the collected output item.
+        response = agent._run_codex_stream({}, client=mock_client)
+
+        assert isinstance(response.output, list)
+        assert response.output == [done_item]
+        assert response.status == "completed"
+
+    def test_codex_stream_iteration_crash_with_nothing_collected_returns_empty(self):
+        """When the SDK crashes on null output before any output item was
+        collected, return an empty-output response so the caller routes to
+        retry/fallback rather than aborting on the raw TypeError."""
+        from run_agent import AIAgent
+
+        agent = AIAgent(
+            api_key="test-key",
+            base_url="https://chatgpt.com/backend-api/codex",
+            model="gpt-5.4",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+        )
+        agent.api_mode = "codex_responses"
+        agent._interrupt_requested = False
+
+        def _crashing_iter():
+            raise TypeError("'NoneType' object is not iterable")
+            yield  # pragma: no cover — makes this a generator
+
+        mock_stream = MagicMock()
+        mock_stream.__enter__ = MagicMock(return_value=mock_stream)
+        mock_stream.__exit__ = MagicMock(return_value=False)
+        mock_stream.__iter__ = MagicMock(return_value=_crashing_iter())
+
+        mock_client = MagicMock()
+        mock_client.responses.stream.return_value = mock_stream
+
+        response = agent._run_codex_stream({}, client=mock_client)
+
+        assert response.output == []
+
     def test_codex_stream_refreshes_activity_on_every_event(self):
         from run_agent import AIAgent
 
